@@ -1,7 +1,7 @@
 defmodule NostrEx.MixProject do
   use Mix.Project
 
-  @version "0.2.3"
+  @version "0.3.0"
   def project do
     [
       app: :nostr_ex,
