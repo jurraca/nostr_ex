@@ -471,17 +471,16 @@ defmodule NostrEx do
   @spec url_to_relay_name(binary()) :: {:ok, relay_name()} | {:error, String.t()}
   defp url_to_relay_name(relay_url) do
     case URI.parse(relay_url) do
-      %URI{host: nil} ->
-        {:error, "Invalid URL: #{relay_url}"}
-
-      %URI{host: host} ->
+      %URI{host: host} when is_binary(host) and host != "" ->
         relay_name = NostrEx.Utils.name_from_host(host)
 
-        if relay_name in list_relays() do
-          {:ok, relay_name}
-        else
-          {:error, "Relay not connected: #{relay_url}"}
+        case RelayManager.lookup(relay_name) do
+          {:ok, _pid} -> {:ok, relay_name}
+          {:error, :not_found} -> {:error, "Relay not connected: #{relay_url}"}
         end
+
+      _ ->
+        {:error, "Invalid URL: #{relay_url}"}
     end
   end
 end

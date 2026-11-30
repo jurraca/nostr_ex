@@ -117,12 +117,14 @@ defmodule NostrEx.Subscription do
     Enum.any?(filter, fn {key, _value} -> valid_filter_key?(key) end)
   end
 
+  @valid_filter_keys MapSet.new(["ids", "authors", "kinds", "since", "until", "limit", "search"])
+  @tag_filter_re ~r/^#[a-zA-Z]$/
+
   defp valid_filter_key?(key) when is_atom(key),
     do: key |> Atom.to_string() |> valid_filter_key?()
 
   defp valid_filter_key?(key) when is_binary(key) do
-    key in ["ids", "authors", "kinds", "since", "until", "limit", "search"] or
-      Regex.match?(~r/^#[a-zA-Z]$/, key)
+    MapSet.member?(@valid_filter_keys, key) or Regex.match?(@tag_filter_re, key)
   end
 
   defp valid_filter_key?(_), do: false

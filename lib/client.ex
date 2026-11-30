@@ -157,7 +157,8 @@ defmodule NostrEx.Client do
   def close_conn(pid) when is_pid(pid), do: DynamicSupervisor.terminate_child(RelayManager, pid)
   def close_conn(_), do: {:error, :not_found}
 
-  @spec subscribe_to_relay(String.t(), String.t(), binary()) :: :ok | {:error, atom() | String.t()}
+  @spec subscribe_to_relay(String.t(), String.t(), binary()) ::
+          :ok | {:error, atom() | String.t()}
   defp subscribe_to_relay(relay_name, sub_id, payload) when is_binary(sub_id) do
     # Record before writing the REQ. The entry persists even if the write
     # fails (relay down): subscriptions recorded during an outage are
@@ -232,6 +233,20 @@ defmodule NostrEx.Client do
   # - {:error, :no_relays | fail_reason, failures}
   @spec fanout([String.t()], [failure()], term(), ([String.t()] -> term()), fun()) ::
           {:ok, term(), [failure()]} | {:error, term(), [failure()]}
+  defp fanout([], rejected_inputs, _fail_reason, _success_value, _fun) do
+    {:error, :no_relays, rejected_inputs}
+  end
+
+  defp fanout([single], rejected_inputs, fail_reason, success_value, fun) do
+    case run_one(single, fun) do
+      {^single, :ok} ->
+        {:ok, success_value.([single]), rejected_inputs}
+
+      {^single, reason} ->
+        {:error, fail_reason, [{single, reason} | rejected_inputs]}
+    end
+  end
+
   defp fanout(targets, rejected_inputs, fail_reason, success_value, fun) do
     outcomes =
       targets
@@ -247,11 +262,9 @@ defmodule NostrEx.Client do
       for({relay, outcome} <- outcomes, outcome != :ok, do: {relay, outcome})
       |> Enum.concat(rejected_inputs)
 
-    if Enum.any?(outcomes, &match?({_relay, :ok}, &1)) do
-      delivered = for {relay, :ok} <- outcomes, do: relay
-      {:ok, success_value.(delivered), failures}
-    else
-      {:error, if(outcomes == [], do: :no_relays, else: fail_reason), failures}
+    case for({relay, :ok} <- outcomes, do: relay) do
+      [] -> {:error, fail_reason, failures}
+      delivered -> {:ok, success_value.(delivered), failures}
     end
   end
 
