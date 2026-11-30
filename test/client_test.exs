@@ -19,6 +19,17 @@ defmodule NostrEx.ClientTest do
       assert {:error, message} = Client.sign_event(event, 12345)
       assert message =~ "signer must be a binary private key"
     end
+
+    test "supports {SignerModule, server} tuples and named local signers" do
+      {:ok, pid} = NostrEx.Signer.Local.start_link(@privkey, name: :named_test_signer)
+
+      {:ok, event} = NostrEx.create_event(1, content: "named signer")
+      assert {:ok, signed_by_name} = Client.sign_event(event, :named_test_signer)
+      assert {:ok, signed_by_tuple} = Client.sign_event(event, {NostrEx.Signer.Local, :named_test_signer})
+      assert signed_by_name.pubkey == signed_by_tuple.pubkey
+
+      GenServer.stop(pid)
+    end
   end
 
   describe "sign_and_serialize/2" do

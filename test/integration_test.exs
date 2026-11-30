@@ -161,6 +161,59 @@ defmodule NostrEx.IntegrationTest do
       assert :ok = NostrEx.Socket.send_message(name, "[]")
     end
 
+    test "abnormal socket crash preserves subscriptions and replays them on respawn", %{
+      relay: relay
+    } do
+      {:ok, name} = NostrEx.connect(FakeRelay.url(relay))
+      {:ok, sub} = NostrEx.subscribe(kinds: [1])
+      wait_for_req(relay)
+
+      {:ok, pid} = NostrEx.RelayManager.lookup(name)
+
+      # Non-:kill abnormal exit invokes terminate/2 before the supervisor respawns.
+      Process.exit(pid, :boom)
+
+      eventually(fn ->
+        assert {:ok, new_pid} = NostrEx.RelayManager.lookup(name)
+        assert new_pid != pid
+        assert match?(%{ready?: true}, NostrEx.Socket.get_status(new_pid))
+
+        reqs = Enum.count(FakeRelay.received(relay), &String.contains?(&1, ~s("REQ")))
+        assert reqs >= 2
+      end)
+
+      assert sub.id in NostrEx.RelayAgent.subscription_ids(name)
+    end
+
+    test "close_sub during an outage removes subscription so reconnect does not replay it" do
+      port = 21_112
+      {:ok, relay_a} = FakeRelay.start_link(port: port)
+      url = FakeRelay.url(relay_a)
+      {:ok, name} = NostrEx.connect(url, backoff_min: 20, backoff_max: 50)
+      {:ok, sub} = NostrEx.subscribe(kinds: [1])
+      wait_for_req(relay_a)
+
+      :ok = FakeRelay.stop(relay_a)
+
+      eventually(fn ->
+        refute match?(%{ready?: true}, NostrEx.Socket.get_status(elem(NostrEx.RelayManager.lookup(name), 1)))
+      end)
+
+      # Closing while the relay is down still removes it from RelayAgent.
+      assert {:error, "close failed", [{^name, :not_ready}]} = NostrEx.close_sub(sub)
+      refute sub.id in NostrEx.list_subs()
+
+      {:ok, relay_b} = FakeRelay.start_link(port: port)
+
+      eventually(fn ->
+        assert {:ok, pid} = NostrEx.RelayManager.lookup(name)
+        assert match?(%{ready?: true}, NostrEx.Socket.get_status(pid))
+      end)
+
+      Process.sleep(100)
+      refute Enum.any?(FakeRelay.received(relay_b), &String.contains?(&1, ~s("REQ")))
+    end
+
     test "send_event delivers to all connected relays concurrently" do
       {:ok, ra} = FakeRelay.start_link()
       {:ok, rb} = FakeRelay.start_link(ip: {127, 0, 0, 2})

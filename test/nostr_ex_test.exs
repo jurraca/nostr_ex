@@ -117,6 +117,20 @@ defmodule NostrExTest do
     end
   end
 
+  describe "close_all_subs/0" do
+    test "returns {:ok, [], []} when no subscriptions are active" do
+      assert {:ok, [], []} = NostrEx.close_all_subs()
+    end
+  end
+
+  describe "subscribe/2" do
+    test "unregisters caller from PubSub when send_sub fails" do
+      before_keys = Registry.keys(NostrEx.PubSub, self())
+      assert {:error, :no_relays, []} = NostrEx.subscribe(kinds: [1])
+      assert Registry.keys(NostrEx.PubSub, self()) == before_keys
+    end
+  end
+
   describe "create_sub -> send_sub -> listen workflow" do
     test "full workflow works without relay connection" do
       {:ok, sub} = NostrEx.create_sub(authors: ["abc123"], kinds: [1])

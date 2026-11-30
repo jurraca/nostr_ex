@@ -29,7 +29,7 @@ defmodule NostrEx.Query do
         on_event: fn event -> send(ingest_pid, {:event, event}) end)
   """
 
-  alias NostrEx.{Client, RelayAgent, Subscription, Utils}
+  alias NostrEx.{Client, Subscription, Utils}
   alias NostrEx.Query.Result
 
   @default_timeout 10_000
@@ -49,26 +49,24 @@ defmodule NostrEx.Query do
       {:ok, sub} ->
         :ok = NostrEx.listen(sub.id)
 
-        case Client.send_sub(sub, send_via: opts[:send_via]) do
-          {:ok, sub_id, failures} ->
-            execute(sub_id, failures, opts)
+        case Client.send_sub_with_delivered(sub, send_via: opts[:send_via]) do
+          {:ok, sub_id, delivered, failures} ->
+            execute(sub_id, delivered, failures, opts)
 
           {:error, reason, failures} ->
-            # The REQ never reached a relay: don't leak the listener we
-            # registered before sending.
+            # The REQ never reached a relay: don't leak the listener or any
+            # outage-queued RelayAgent entries for this one-shot query.
+            _ = Client.close_sub(sub.id)
             Registry.unregister(NostrEx.PubSub, sub.id)
+            flush_sub_messages(sub.id)
             {:error, reason, failures}
         end
     end
   end
 
-  defp execute(sub_id, failures, opts) do
+  defp execute(sub_id, delivered, failures, opts) do
     try do
-      expected =
-        sub_id
-        |> RelayAgent.get_relays_for_sub()
-        |> MapSet.new()
-
+      expected = MapSet.new(delivered)
       deadline = System.monotonic_time(:millisecond) + (opts[:timeout] || @default_timeout)
 
       state = %{
@@ -92,19 +90,20 @@ defmodule NostrEx.Query do
       # timeout, cap, callback crash and exit signals alike.
       _ = Client.close_sub(sub_id)
       Registry.unregister(NostrEx.PubSub, sub_id)
+      flush_sub_messages(sub_id)
     end
   end
 
   # Terminates when every expected relay has answered (EOSE or CLOSED), the
   # event cap is reached, or the deadline passes. The expected set is seeded
-  # from the relays that actually recorded the REQ, so a relay that never
-  # received it can't block completion until timeout.
+  # from the relays that actually accepted the REQ write, so a relay that was
+  # down or not_ready can't block completion until timeout.
   defp loop(state, sub_id, deadline) do
     cond do
       MapSet.size(state.expected) == 0 ->
         %{state | completion: :eose}
 
-      is_integer(state.max_events) and length(state.events) >= state.max_events ->
+      is_integer(state.max_events) and MapSet.size(state.seen) >= state.max_events ->
         %{state | completion: :max_events}
 
       true ->
@@ -129,6 +128,18 @@ defmodule NostrEx.Query do
               remaining -> %{state | completion: :timeout}
             end
         end
+    end
+  end
+
+  defp flush_sub_messages(sub_id) do
+    receive do
+      {:event, ^sub_id, _} -> flush_sub_messages(sub_id)
+      {:eose, ^sub_id, _} -> flush_sub_messages(sub_id)
+      {:close, ^sub_id, _} -> flush_sub_messages(sub_id)
+      {:close, ^sub_id, _, _} -> flush_sub_messages(sub_id)
+      {:notice, ^sub_id, _, _} -> flush_sub_messages(sub_id)
+    after
+      0 -> :ok
     end
   end
 

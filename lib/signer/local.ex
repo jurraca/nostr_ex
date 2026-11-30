@@ -29,9 +29,9 @@ defmodule NostrEx.Signer.Local do
     GenServer.call(signer_pid, :get_pubkey)
   end
 
-  @spec ping(pid()) :: {:ok, String.t()}
-  def ping(signer_pid) when is_pid(signer_pid) do
-    GenServer.call(signer_pid, {:ping})
+  @spec ping(pid() | atom()) :: {:ok, String.t()}
+  def ping(signer_pid) when is_pid(signer_pid) or is_atom(signer_pid) do
+    GenServer.call(signer_pid, :ping)
   end
 
   @spec connect(pid(), binary(), binary() | nil, [String.t()]) :: {:ok, String.t()}
@@ -61,7 +61,7 @@ defmodule NostrEx.Signer.Local do
     {:reply, {:ok, pubkey}, state}
   end
 
-  def handle_call({:ping}, _from, state) do
+  def handle_call(:ping, _from, state) do
     {:reply, {:ok, "pong"}, state}
   end
 

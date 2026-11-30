@@ -60,7 +60,7 @@ defmodule NostrEx.Client do
   def sign_and_send_event(_event, _signer_or_privkey, _opts),
     do: {:error, {:invalid_event, "must be an %Event{} struct"}, []}
 
-  @spec send_to_relay(atom(), binary()) :: :ok | {:error, atom() | String.t()}
+  @spec send_to_relay(String.t(), binary()) :: :ok | {:error, atom() | String.t()}
   defp send_to_relay(relay, payload) when is_binary(payload) do
     Socket.send_message(relay, payload)
   end
@@ -85,76 +85,84 @@ defmodule NostrEx.Client do
   """
   @spec send_sub(NostrEx.Subscription.t(), keyword()) ::
           {:ok, String.t(), [failure()]} | {:error, term(), [failure()]}
-  def send_sub(%NostrEx.Subscription{id: sub_id, filters: filters}, opts \\ []) do
+  def send_sub(%NostrEx.Subscription{} = sub, opts \\ []) do
+    case send_sub_with_delivered(sub, opts) do
+      {:ok, sub_id, _delivered, failures} -> {:ok, sub_id, failures}
+      error -> error
+    end
+  end
+
+  @doc false
+  @spec send_sub_with_delivered(NostrEx.Subscription.t(), keyword()) ::
+          {:ok, String.t(), [String.t()], [failure()]} | {:error, term(), [failure()]}
+  def send_sub_with_delivered(%NostrEx.Subscription{id: sub_id, filters: filters}, opts \\ []) do
     message = serialize_subscription(sub_id, filters)
     {relay_names, rejected_inputs} = get_relays(opts[:send_via])
 
-    fanout(
-      relay_names,
-      rejected_inputs,
-      "subscribe failed",
-      fn _delivered -> sub_id end,
-      fn relay_name ->
-        subscribe_to_relay(relay_name, sub_id, message)
-      end
-    )
+    case fanout(
+           relay_names,
+           rejected_inputs,
+           "subscribe failed",
+           &Function.identity/1,
+           fn relay_name ->
+             subscribe_to_relay(relay_name, sub_id, message)
+           end
+         ) do
+      {:ok, delivered, failures} -> {:ok, sub_id, delivered, failures}
+      error -> error
+    end
   end
 
   @type close_result ::
-          {:ok, closed :: [String.t()], Keyword.t()}
-          | {:error, String.t(), Keyword.t()}
+          {:ok, closed :: [String.t()], [failure()]}
+          | {:error, term(), [failure()]}
 
   @doc """
   Close a subscription by ID.
 
-  Sends CLOSE message to all relays that know about this subscription.
+  Sends CLOSE message to all relays that know about this subscription and
+  always removes the subscription from `RelayAgent` so closed subscriptions
+  are never replayed on reconnect.
 
   Returns the fan-out contract: `{:ok, closed_relays, failures}`,
   `{:error, "close failed", failures}` when no relay acknowledged, or
   `{:error, :sub_not_found, []}` for an unknown subscription ID.
   """
-  @spec close_sub(String.t()) ::
-          {:ok, [String.t()], [failure()]} | {:error, term(), [failure()]}
+  @spec close_sub(String.t()) :: close_result()
   def close_sub(sub_id) when is_binary(sub_id) do
-    if sub_id not in RelayAgent.get_unique_subscriptions() do
-      {:error, :sub_not_found, []}
-    else
-      relays = RelayAgent.get_relays_for_sub(sub_id)
-      request = Message.close(sub_id) |> Message.serialize()
+    case RelayAgent.get_relays_for_sub(sub_id) do
+      [] ->
+        {:error, :sub_not_found, []}
 
-      fanout(relays, [], "close failed", &Function.identity/1, fn relay_name ->
-        case send_to_relay(relay_name, request) do
-          :ok ->
-            RelayAgent.delete_subscription(relay_name, sub_id)
-            :ok
+      relays ->
+        request = Message.close(sub_id) |> Message.serialize()
 
-          error ->
-            error
-        end
-      end)
+        fanout(relays, [], "close failed", &Function.identity/1, fn relay_name ->
+          # Always remove from RelayAgent even if the relay is currently down
+          # or not ready, so a closed subscription is never resurrected on reconnect.
+          RelayAgent.delete_subscription(relay_name, sub_id)
+          send_to_relay(relay_name, request)
+        end)
     end
   end
 
   @doc """
   Close a connection to a relay by name or pid.
   """
-  @spec close_conn(String.t()) :: :ok | {:error, :not_found}
+  @spec close_conn(String.t() | pid()) :: :ok | {:error, :not_found}
   def close_conn(relay_name) when is_binary(relay_name) do
-    case Registry.lookup(NostrEx.RelayRegistry, relay_name) do
-      [{pid, _}] -> close_conn(pid)
-      _ -> {:error, :not_found}
-    end
+    RelayManager.disconnect(relay_name)
   end
 
   def close_conn(pid) when is_pid(pid), do: DynamicSupervisor.terminate_child(RelayManager, pid)
   def close_conn(_), do: {:error, :not_found}
 
-  @spec subscribe_to_relay(atom(), String.t(), binary()) :: :ok | {:error, String.t()}
+  @spec subscribe_to_relay(String.t(), String.t(), binary()) :: :ok | {:error, atom() | String.t()}
   defp subscribe_to_relay(relay_name, sub_id, payload) when is_binary(sub_id) do
     # Record before writing the REQ. The entry persists even if the write
     # fails (relay down): subscriptions recorded during an outage are
     # replayed automatically once the socket reconnects. Only a genuine
-    # relay rejection (CLOSED) removes an entry.
+    # relay rejection (CLOSED) or explicit close_sub removes an entry.
     :ok = RelayAgent.put_subscription(relay_name, sub_id, payload)
     send_to_relay(relay_name, payload)
   end
@@ -163,20 +171,20 @@ defmodule NostrEx.Client do
     Event.sign(event, privkey)
   end
 
-  def sign_event(%Event{} = event, signer_pid) when is_pid(signer_pid) do
-    case NostrEx.Signer.Local.sign_event(signer_pid, event) do
-      {:ok, signed_event} ->
-        {:ok, signed_event}
+  def sign_event(%Event{} = event, {signer_mod, signer_server})
+      when is_atom(signer_mod) and (is_pid(signer_server) or is_atom(signer_server)) do
+    signer_mod.sign_event(signer_server, event)
+  end
 
-      {:error, reason} ->
-        {:error, reason}
-    end
+  def sign_event(%Event{} = event, signer_server)
+      when is_pid(signer_server) or is_atom(signer_server) do
+    NostrEx.Signer.Local.sign_event(signer_server, event)
   end
 
   def sign_event(%Event{}, signer_or_privkey),
     do:
       {:error,
-       "signer must be a binary private key or struct implementing NostrEx.Signer, got: #{inspect(signer_or_privkey)}"}
+       "signer must be a binary private key, a signer pid/name, or {SignerModule, server}, got: #{inspect(signer_or_privkey)}"}
 
   @doc """
   Sign an event with a private key or signer and serialize it as a JSON message.
@@ -229,7 +237,8 @@ defmodule NostrEx.Client do
       targets
       |> Task.async_stream(&run_one(&1, fun),
         max_concurrency: @fanout_concurrency,
-        timeout: @fanout_timeout
+        timeout: @fanout_timeout,
+        on_timeout: :kill_task
       )
       |> Enum.zip(targets)
       |> Enum.map(&unwrap/1)
@@ -288,20 +297,22 @@ defmodule NostrEx.Client do
 
   @spec normalize(relay :: term()) :: {:ok, String.t()} | {:error, :not_connected}
   defp normalize(relay) when is_binary(relay) do
-    registered = RelayManager.registered_names()
-
-    cond do
-      relay in registered ->
+    case RelayManager.lookup(relay) do
+      {:ok, _pid} ->
         {:ok, relay}
 
-      true ->
-        host = relay |> URI.parse() |> Map.get(:host)
+      {:error, :not_found} ->
+        case URI.parse(relay) do
+          %URI{host: host} when is_binary(host) and host != "" ->
+            name = Utils.name_from_host(host)
 
-        if host do
-          name = Utils.name_from_host(host)
-          if name in registered, do: {:ok, name}, else: {:error, :not_connected}
-        else
-          {:error, :not_connected}
+            case RelayManager.lookup(name) do
+              {:ok, _pid} -> {:ok, name}
+              {:error, :not_found} -> {:error, :not_connected}
+            end
+
+          _ ->
+            {:error, :not_connected}
         end
     end
   end

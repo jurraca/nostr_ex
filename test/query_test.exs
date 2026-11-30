@@ -205,4 +205,44 @@ defmodule NostrEx.QueryTest do
   test "returns :no_relays when nothing is connected" do
     assert {:error, :no_relays, []} = NostrEx.query([kinds: [1]], timeout: 500)
   end
+
+  test "completes on EOSE from ready relays without waiting for a backing-off relay" do
+    {:ok, live} = FakeRelay.start_link()
+    {:ok, dead} = FakeRelay.start_link(ip: {127, 0, 0, 2})
+    dead_url = FakeRelay.url(dead)
+    :ok = FakeRelay.stop(dead)
+
+    {:ok, live_name} = NostrEx.connect(FakeRelay.url(live))
+    assert {:error, _} = NostrEx.connect(dead_url, readiness_timeout: 150, backoff_min: 50)
+
+    on_req(live, fn sub_id ->
+      FakeRelay.push_event(live, sub_id, content: "from live")
+      FakeRelay.push_eose(live, sub_id)
+    end)
+
+    assert {:ok, result} =
+             NostrEx.query([kinds: [1]], send_via: [live_name, "127.0.0.2"], timeout: 2_000)
+
+    assert result.completion == :eose
+    assert Enum.map(result.events, & &1.content) == ["from live"]
+    assert {"127.0.0.2", :not_ready} in result.failures
+  end
+
+  test "flushes residual subscription messages from the caller mailbox after max_events", %{
+    relay: relay
+  } do
+    {:ok, name} = NostrEx.connect(FakeRelay.url(relay))
+
+    on_req(relay, fn sub_id ->
+      for i <- 1..10, do: FakeRelay.push_event(relay, sub_id, content: "event #{i}")
+      FakeRelay.push_eose(relay, sub_id)
+    end)
+
+    assert {:ok, result} =
+             NostrEx.query([kinds: [1]], send_via: [name], timeout: 2_000, max_events: 1)
+
+    sub_id = result.sub_id
+    refute_receive {:event, ^sub_id, _}, 100
+    refute_receive {:eose, ^sub_id, _}, 100
+  end
 end

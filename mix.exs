@@ -17,13 +17,13 @@ defmodule NostrEx.MixProject do
   end
 
   defp description() do
-    "A Nostr client library for Elixir. Uses `nostr_lib` and `mint` to connect to relays, send events, and subscribe to relays."
+    "A Nostr client library for Elixir. Uses `nostr_core` and `mint` to connect to relays, send events, and subscribe to relays."
   end
 
   defp package do
     [
       name: "nostr_ex",
-      maintainers: ["jurraca <julienu@pm.me"],
+      maintainers: ["jurraca <julienu@pm.me>"],
       files: ~w(lib .formatter.exs mix.exs README* LICENSE* CHANGELOG*),
       licenses: ["MIT"],
       links: %{

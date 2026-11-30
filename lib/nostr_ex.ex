@@ -152,7 +152,7 @@ defmodule NostrEx do
   end
 
   def create_event(_kind, _attrs) do
-    {:error, "invalid args: kind must be an integer, attrs must be a map or keyword list.}"}
+    {:error, "invalid args: kind must be an integer, attrs must be a map or keyword list."}
   end
 
   @doc """
@@ -195,8 +195,7 @@ defmodule NostrEx do
       iex> NostrEx.send_event(signed, send_via: ["relay.example.com"])
       {:ok, "event_id_abc123...", []}
   """
-  @spec send_event(Event.t(), keyword()) ::
-          {:ok, event_id(), [Keyword.t()]} | {:error, term(), [Keyword.t()]}
+  @spec send_event(Event.t(), keyword()) :: Client.send_result()
   def send_event(event, opts \\ [])
   def send_event(%Event{sig: nil}, _opts), do: {:error, :unsigned_event, []}
   def send_event(%Event{} = event, opts), do: Client.send_event(event, opts)
@@ -249,7 +248,7 @@ defmodule NostrEx do
       {:ok, "123zyx...", []}
   """
   @spec send_sub(Subscription.t(), keyword()) ::
-          {:ok, sub_id(), [Keyword.t()]} | {:error, term(), [Keyword.t()]}
+          {:ok, sub_id(), [Client.failure()]} | {:error, term(), [Client.failure()]}
   def send_sub(%Subscription{} = sub, opts \\ []), do: Client.send_sub(sub, opts)
 
   @doc """
@@ -271,13 +270,29 @@ defmodule NostrEx do
       iex> {:ok, sub} = NostrEx.subscribe(authors: [pubkey], kinds: [1])
       iex> receive do {:event, _sub_id, event} -> event end
   """
+  # The `with` falls through with either `create_sub/1`'s `{:error, String.t()}`
+  # or `send_sub/2`'s `{:error, term(), [failure()]}` — e.g. `{:error, :no_relays, []}`
+  # when no relays are connected.
   @spec subscribe(keyword() | [keyword()], keyword()) ::
-          {:ok, Subscription.t()} | {:error, String.t()}
+          {:ok, Subscription.t()}
+          | {:error, String.t()}
+          | {:error, term(), [Client.failure()]}
   def subscribe(filters, opts \\ []) do
-    with {:ok, sub} <- create_sub(filters),
-         :ok <- listen(sub),
-         {:ok, _sub_id, _failures} <- send_sub(sub, opts) do
-      {:ok, sub}
+    case create_sub(filters) do
+      {:error, reason} ->
+        {:error, reason}
+
+      {:ok, sub} ->
+        :ok = listen(sub)
+
+        case send_sub(sub, opts) do
+          {:ok, _sub_id, _failures} ->
+            {:ok, sub}
+
+          {:error, reason, failures} ->
+            Registry.unregister(NostrEx.PubSub, sub.id)
+            {:error, reason, failures}
+        end
     end
   end
 
@@ -337,8 +352,7 @@ defmodule NostrEx do
       iex> NostrEx.close_sub("sub456")
       {:ok, ["relay_test_com"], [{"relay_two_net", "close failed"]}
   """
-  @spec close_sub(Subscription.t() | sub_id()) ::
-          {:ok, [String.t()], Keyword.t()} | {:error, String.t(), Keyword.t()}
+  @spec close_sub(Subscription.t() | sub_id()) :: Client.close_result()
   def close_sub(%Subscription{id: sub_id}), do: Client.close_sub(sub_id)
   def close_sub(sub_id) when is_binary(sub_id), do: Client.close_sub(sub_id)
 
@@ -396,19 +410,12 @@ defmodule NostrEx do
   def listen(:relay_events), do: do_listen(:relay_events)
   def listen(sub_id) when is_binary(sub_id), do: do_listen(sub_id)
 
-  defp do_listen(sub_id) do
-    already_registered? =
-      NostrEx.PubSub
-      |> Registry.lookup(sub_id)
-      |> Enum.any?(fn {pid, _} -> pid == self() end)
-
-    if already_registered? do
+  defp do_listen(topic) do
+    if topic in Registry.keys(NostrEx.PubSub, self()) do
       :ok
     else
-      case Registry.register(NostrEx.PubSub, sub_id, []) do
-        {:ok, _pid} -> :ok
-        {:error, {:already_registered, _}} -> :ok
-      end
+      {:ok, _pid} = Registry.register(NostrEx.PubSub, topic, [])
+      :ok
     end
   end
 
@@ -433,19 +440,31 @@ defmodule NostrEx do
   @doc """
   Close all active subscriptions.
   """
-  @spec close_all_subs() :: {:ok, [String.t()], Keyword.t()} | {:error, String.t(), Keyword.t()}
+  @spec close_all_subs() :: Client.close_result()
   def close_all_subs do
-    results = Enum.map(list_subs(), &Client.close_sub/1)
+    case list_subs() do
+      [] ->
+        {:ok, [], []}
 
-    {closed, failed} =
-      Enum.reduce(results, {[], []}, fn
-        {:ok, relays, failures}, {c, f} -> {c ++ relays, f ++ failures}
-        {:error, _reason, failures}, {c, f} -> {c, f ++ failures}
-      end)
+      subs ->
+        {closed_rev, failed_rev} =
+          Enum.reduce(subs, {[], []}, fn sub_id, {c, f} ->
+            case Client.close_sub(sub_id) do
+              {:ok, relays, failures} ->
+                {Enum.reverse(relays, c), Enum.reverse(failures, f)}
 
-    case closed do
-      [] -> {:error, "close failed", failed}
-      _ -> {:ok, closed, failed}
+              {:error, _reason, failures} ->
+                {c, Enum.reverse(failures, f)}
+            end
+          end)
+
+        closed = Enum.reverse(closed_rev)
+        failed = Enum.reverse(failed_rev)
+
+        case closed do
+          [] -> {:error, "close failed", failed}
+          _ -> {:ok, closed, failed}
+        end
     end
   end
 
