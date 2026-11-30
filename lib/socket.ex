@@ -19,6 +19,7 @@ defmodule NostrEx.Socket do
       url: URI.to_string(state.uri),
       name: state.name,
       state: :connecting | :ready | :backoff | :closing,
+      attempt: non_neg_integer(),
       closing?: state.closing?,
       ready?: state.ready?
     }
@@ -696,9 +697,9 @@ defmodule NostrEx.Socket do
     state
   end
 
-  # Replay every subscription recorded in the RelayAgent for this relay.
-  # The Agent is the source of truth: entries survive process death, so a
-  # crash-respawned socket restores subscriptions that were active before
+  # Replay every subscription recorded in RelayAgent for this relay.
+  # RelayAgent's ETS table is the source of truth: entries survive socket death,
+  # so a crash-respawned socket restores subscriptions that were active before
   # the crash, and subs recorded during an outage apply on reconnect.
   @spec replay_subscriptions(%__MODULE__{}) :: %__MODULE__{}
   defp replay_subscriptions(state) do

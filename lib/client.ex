@@ -10,6 +10,7 @@ defmodule NostrEx.Client do
   alias NostrEx.{RelayAgent, RelayManager, Socket, Utils}
 
   @type failure :: {relay :: String.t() | term(), reason :: term()}
+  @type signer :: binary() | pid() | atom() | {module(), pid() | atom()}
 
   @type send_result ::
           {:ok, event_id :: binary(), [failure()]}
@@ -49,7 +50,7 @@ defmodule NostrEx.Client do
   """
   def sign_and_send_event(event, signer_or_privkey, opts \\ [])
 
-  @spec sign_and_send_event(Event.t(), binary() | struct(), keyword()) :: send_result()
+  @spec sign_and_send_event(Event.t(), signer(), keyword()) :: send_result()
   def sign_and_send_event(%Event{} = event, signer_or_privkey, opts) do
     case sign_event(event, signer_or_privkey) do
       {:ok, signed_event} -> send_event(signed_event, opts)
@@ -190,7 +191,7 @@ defmodule NostrEx.Client do
   @doc """
   Sign an event with a private key or signer and serialize it as a JSON message.
   """
-  @spec sign_and_serialize(Event.t(), binary() | struct()) ::
+  @spec sign_and_serialize(Event.t(), signer()) ::
           {:ok, binary(), binary()} | {:error, String.t()}
   def sign_and_serialize(%Event{} = event, signer_or_privkey) do
     case sign_event(event, signer_or_privkey) do

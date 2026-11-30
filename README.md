@@ -9,7 +9,7 @@ Add `nostr_ex` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:nostr_ex, "~> 0.2.2"}
+    {:nostr_ex, "~> 0.3.0"}
   ]
 end
 ```
@@ -40,15 +40,16 @@ Pass event filters to `create_sub/1`:
 ```elixir
 # Receive only new events
 now = DateTime.utc_now() |> DateTime.to_unix()
-NostrEx.create_sub(kinds: [1], since: now)
-> {:ok, %NostrEx.Subscription{...}}
+{:ok, sub} = NostrEx.create_sub(kinds: [1], since: now)
+
+# Register this process before sending so early events aren't missed
+:ok = NostrEx.listen(sub)
 
 # Send the subscription
-NostrEx.send_sub(sub)
-> {:ok, "abc123f891..."}
+{:ok, _sub_id, _failures} = NostrEx.send_sub(sub)
 ```
 
-Subscriptions survive disconnects: REQ payloads are recorded before being sent and replayed automatically after every successful handshake — including subscriptions created *while* a relay was down (they apply once it returns). Only a genuine relay `CLOSED` message removes a subscription.
+Subscriptions survive disconnects: REQ payloads are recorded before being sent and replayed automatically after every successful handshake — including subscriptions created *while* a relay was down (they apply once it returns). A relay `CLOSED` message or an explicit `NostrEx.close_sub/1` removes the subscription.
 
 ### Reconnecting
 
@@ -71,6 +72,7 @@ receive do
   {:relay_up, name} -> IO.puts("#{name} is back")
   {:relay_down, name, reason} -> IO.puts("#{name} down: #{reason}")
   {:retry_scheduled, name, attempt, delay_ms} -> IO.puts("retrying #{name} in #{delay_ms}ms")
+  {:relay_failed, name, attempts} -> IO.puts("#{name} gave up after #{attempts} attempts")
 end
 ```
 
@@ -78,8 +80,7 @@ end
 
 There are two main modes of receiving events: use the provided `NostrEx.Listener` pattern, or roll your own via a custom GenServer or simple `receive` loop.
 
-NostrEx receives events at the process that created the subscription.
-A simple event handler to print kind 1 notes might look like:
+Any process registered via `NostrEx.listen/1` (or the calling process when using `NostrEx.subscribe/2`) receives subscription messages:
 
 ```elixir
 receive do
@@ -174,7 +175,7 @@ iex(4)> NostrEx.create_event(1, content: "hello joe")
 }}
 
 # Sign the event with your hex-encoded private key
-iex(3)> {:ok, signed} = NostrEx.sign_event(event, private_key)
+iex(3)> {:ok, signed} = NostrEx.sign_event(event, privkey)
 {:ok,
  %NostrCore.Event{
    id: "871a08bf8e1b6d286d92238ce44648a94f7397042dd01a4ecc6db0afed745ec3",

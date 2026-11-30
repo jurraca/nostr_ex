@@ -11,7 +11,7 @@ defmodule NostrEx.RelayManager do
   - `registered_names/0`: returns a list of Registry names for currently connected relay `pid`s.
   - `lookup/1`: takes a registered name, returns its `pid`
   - `get_states/0`: returns the `Socket.get_status/1` for each relay, which includes the URL and registered name
-  - `relays/0`: a convenience for `DynamicSupervisor.which_children(Socket)`
+  - `relays/0`: a convenience for `DynamicSupervisor.which_children(__MODULE__)`
 
   `Socket` functions only take a `pid` or a registered name to identify a relay.
   """
@@ -44,6 +44,7 @@ defmodule NostrEx.RelayManager do
 
   ## Options
   - `:readiness_timeout` - ms to wait for the handshake (default 5000)
+  - `:connect_timeout` - TCP/TLS connect timeout in ms per attempt (default 5000)
   - `:backoff_min` / `:backoff_max` - reconnect delay bounds (ms)
   - `:max_attempts` - reconnect attempts before giving up (default `:infinity`)
   """
