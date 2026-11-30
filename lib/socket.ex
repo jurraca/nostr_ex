@@ -45,6 +45,7 @@ defmodule NostrEx.Socket do
   @default_call_timeout 5_000
   @default_backoff_min 500
   @default_backoff_max 30_000
+  @default_connect_timeout 5_000
 
   defstruct [
     :uri,
@@ -57,6 +58,9 @@ defmodule NostrEx.Socket do
     :lifecycle,
     :attempt,
     :retry_timer,
+    :connect_task_pid,
+    :connect_task_ref,
+    :connect_timeout,
     :backoff_min,
     :backoff_max,
     :max_attempts,
@@ -138,6 +142,7 @@ defmodule NostrEx.Socket do
       lifecycle: :connecting,
       attempt: 0,
       retry_timer: nil,
+      connect_timeout: Keyword.get(opts, :connect_timeout, @default_connect_timeout),
       backoff_min: Keyword.get(opts, :backoff_min, @default_backoff_min),
       backoff_max: Keyword.get(opts, :backoff_max, @default_backoff_max),
       max_attempts: Keyword.get(opts, :max_attempts, :infinity)
@@ -149,14 +154,27 @@ defmodule NostrEx.Socket do
   @impl GenServer
   def handle_continue(:connect, state), do: attempt_connection(state)
 
+  # Perform TCP/TLS connect + WS upgrade asynchronously so the Socket
+  # GenServer stays responsive to get_status/send_message during slow or
+  # firewalled handshakes.
   defp attempt_connection(state) do
-    case establish_connection(state.uri) do
-      {:ok, conn, request_ref} ->
-        {:noreply, %{state | conn: conn, request_ref: request_ref, lifecycle: :connecting}}
+    owner = self()
+    uri = state.uri
+    timeout = state.connect_timeout
 
-      {:error, reason} ->
-        connection_lost(reason, state)
-    end
+    {pid, ref} =
+      spawn_monitor(fn ->
+        result = establish_connection(uri, owner, timeout)
+        send(owner, {:connect_result, self(), result})
+      end)
+
+    {:noreply,
+     %{
+       state
+       | lifecycle: :connecting,
+         connect_task_pid: pid,
+         connect_task_ref: ref
+     }}
   end
 
   # A connection was lost or could not be established: tear it down and
@@ -168,14 +186,24 @@ defmodule NostrEx.Socket do
     state =
       state
       |> Map.put(:last_error, reason)
+      |> cancel_connect_task()
       |> teardown_connection()
       |> Map.put(:ready?, false)
+      |> Map.put(:closing?, false)
 
     if was_ready? do
       broadcast(:relay_events, {:relay_down, state.name, reason})
     end
 
     schedule_retry(state)
+  end
+
+  defp cancel_connect_task(%{connect_task_pid: nil} = state), do: state
+
+  defp cancel_connect_task(%{connect_task_pid: pid, connect_task_ref: ref} = state) do
+    if is_reference(ref), do: Process.demonitor(ref, [:flush])
+    if is_pid(pid), do: Process.exit(pid, :kill)
+    %{state | connect_task_pid: nil, connect_task_ref: nil}
   end
 
   defp teardown_connection(%{conn: nil} = state), do: %{state | websocket: nil, request_ref: nil}
@@ -221,10 +249,20 @@ defmodule NostrEx.Socket do
   @impl GenServer
   @spec handle_call({:send_text, binary()}, GenServer.from(), %__MODULE__{}) ::
           {:reply, :ok | {:error, atom()}, %__MODULE__{}}
+          | {:stop, {:shutdown, :max_attempts}, {:error, atom()}, %__MODULE__{}}
   def handle_call({:send_text, text}, _from, %{ready?: true} = state) do
     case send_text_frame(state, text) do
       {:ok, new_state} ->
         {:reply, :ok, new_state}
+
+      {:error, :connection_closed, new_state} ->
+        case connection_lost("connection closed on send", new_state) do
+          {:noreply, updated_state} ->
+            {:reply, {:error, :connection_closed}, updated_state}
+
+          {:stop, stop_reason, updated_state} ->
+            {:stop, stop_reason, {:error, :connection_closed}, updated_state}
+        end
 
       {:error, reason, new_state} ->
         {:reply, {:error, reason}, new_state}
@@ -238,8 +276,15 @@ defmodule NostrEx.Socket do
 
   @impl GenServer
   @spec handle_call(:status, GenServer.from(), %__MODULE__{}) ::
-          {:reply, %{url: String.t(), name: String.t(), ready?: boolean(), closing?: boolean()},
-           %__MODULE__{}}
+          {:reply,
+           %{
+             url: String.t(),
+             name: String.t(),
+             state: :connecting | :ready | :backoff | :closing,
+             attempt: non_neg_integer(),
+             ready?: boolean(),
+             closing?: boolean()
+           }, %__MODULE__{}}
   def handle_call(:status, _from, state) do
     status_data = build_status(state)
     {:reply, status_data, state}
@@ -247,11 +292,72 @@ defmodule NostrEx.Socket do
 
   @impl GenServer
   @spec handle_info(term(), %__MODULE__{}) ::
-          {:noreply, %__MODULE__{}} | {:stop, :normal, %__MODULE__{}}
+          {:noreply, %__MODULE__{}} | {:stop, term(), %__MODULE__{}}
   # Supervisor shutdown (explicit disconnect terminates the child).
+  def handle_info({:EXIT, _pid, :shutdown}, state), do: {:stop, :shutdown, state}
+  def handle_info({:EXIT, _pid, {:shutdown, _} = reason}, state), do: {:stop, reason, state}
+  def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, state}
+
   def handle_info({:EXIT, _pid, reason}, state) do
-    Logger.debug("Relay process exiting: #{inspect(reason)}")
-    {:stop, :normal, state}
+    Logger.warning("Relay #{state.name} received abnormal EXIT: #{inspect(reason)}")
+    {:stop, reason, state}
+  end
+
+  def handle_info(
+        {:connect_result, pid, {:ok, conn, request_ref}},
+        %{connect_task_pid: pid, connect_task_ref: ref} = state
+      ) do
+    if is_reference(ref), do: Process.demonitor(ref, [:flush])
+
+    case Mint.HTTP.set_mode(conn, :active) do
+      {:ok, conn} ->
+        {:noreply,
+         %{
+           state
+           | conn: conn,
+             request_ref: request_ref,
+             lifecycle: :connecting,
+             connect_task_pid: nil,
+             connect_task_ref: nil
+         }}
+
+      {:error, reason} ->
+        _ = Mint.HTTP.close(conn)
+
+        connection_lost(
+          "Connection error: #{error_message(reason)}",
+          %{state | connect_task_pid: nil, connect_task_ref: nil}
+        )
+    end
+  end
+
+  def handle_info(
+        {:connect_result, pid, {:error, reason}},
+        %{connect_task_pid: pid, connect_task_ref: ref} = state
+      ) do
+    if is_reference(ref), do: Process.demonitor(ref, [:flush])
+    connection_lost(reason, %{state | connect_task_pid: nil, connect_task_ref: nil})
+  end
+
+  # Late result from a superseded/cancelled connect task: close any leaked conn.
+  def handle_info({:connect_result, _pid, {:ok, conn, _ref}}, state) do
+    _ = Mint.HTTP.close(conn)
+    {:noreply, state}
+  end
+
+  def handle_info({:connect_result, _pid, {:error, _reason}}, state), do: {:noreply, state}
+
+  def handle_info(
+        {:DOWN, ref, :process, pid, reason},
+        %{connect_task_pid: pid, connect_task_ref: ref} = state
+      ) do
+    state = %{state | connect_task_pid: nil, connect_task_ref: nil}
+
+    if reason == :normal do
+      {:noreply, state}
+    else
+      connection_lost("connect task exited: #{inspect(reason)}", state)
+    end
   end
 
   def handle_info(:attempt, %{lifecycle: :backoff} = state), do: attempt_connection(state)
@@ -285,7 +391,7 @@ defmodule NostrEx.Socket do
 
       {:error, conn, reason, _responses} ->
         Logger.error("WebSocket stream error: #{inspect(reason)}")
-        {:noreply, %{state | conn: conn}}
+        connection_lost("stream error: #{error_message(reason)}", %{state | conn: conn})
 
       :unknown ->
         {:noreply, state}
@@ -294,38 +400,57 @@ defmodule NostrEx.Socket do
 
   @impl GenServer
   @spec terminate(term(), %__MODULE__{}) :: :ok
-  def terminate(_reason, state) do
-    case RelayAgent.subscription_ids(state.name) do
-      [] ->
-        :ok
+  def terminate(reason, state) do
+    _ = cancel_connect_task(state)
 
-      sub_ids ->
-        Enum.each(sub_ids, fn sub_id ->
-          close_message =
-            sub_id
-            |> Message.close()
-            |> Message.serialize()
+    if intentional_shutdown?(reason) do
+      _ =
+        case RelayAgent.subscription_ids(state.name) do
+          [] ->
+            state
 
-          _ = send_close_frame(state, close_message)
-        end)
+          sub_ids ->
+            Enum.reduce(sub_ids, state, fn sub_id, acc ->
+              close_message =
+                sub_id
+                |> Message.close()
+                |> Message.serialize()
+
+              send_close_frame(acc, close_message)
+            end)
+        end
+
+      RelayAgent.delete_relay(state.name)
     end
 
-    RelayAgent.delete_relay(state.name)
+    _ = teardown_connection(state)
     :ok
   end
+
+  defp intentional_shutdown?(:normal), do: true
+  defp intentional_shutdown?(:shutdown), do: true
+  defp intentional_shutdown?({:shutdown, _}), do: true
+  defp intentional_shutdown?(_), do: false
 
   ## Private Functions
 
   @spec via_tuple(String.t()) :: {:via, Registry, {module(), String.t()}}
   defp via_tuple(name), do: {:via, Registry, {RelayRegistry, name}}
 
-  @spec establish_connection(URI.t()) :: {:ok, Mint.HTTP.t(), reference()} | {:error, String.t()}
-  defp establish_connection(uri) do
+  @spec establish_connection(URI.t(), pid(), non_neg_integer()) ::
+          {:ok, Mint.HTTP.t(), reference()} | {:error, String.t()}
+  defp establish_connection(uri, owner, connect_timeout) do
     http_scheme = if uri.scheme == "wss", do: :https, else: :http
-    ws_scheme = String.to_atom(uri.scheme)
+    ws_scheme = if uri.scheme == "wss", do: :wss, else: :ws
 
-    with {:ok, conn} <- Mint.HTTP.connect(http_scheme, uri.host, uri.port, protocols: [:http1]),
-         {:ok, conn, ref} <- Mint.WebSocket.upgrade(ws_scheme, conn, uri.path, []) do
+    with {:ok, conn} <-
+           Mint.HTTP.connect(http_scheme, uri.host, uri.port,
+             protocols: [:http1],
+             mode: :passive,
+             transport_opts: [timeout: connect_timeout]
+           ),
+         {:ok, conn, ref} <- Mint.WebSocket.upgrade(ws_scheme, conn, uri.path, []),
+         {:ok, conn} <- Mint.HTTP.controlling_process(conn, owner) do
       {:ok, conn, ref}
     else
       {:error, %Mint.TransportError{} = error} ->
@@ -336,8 +461,12 @@ defmodule NostrEx.Socket do
         msg = Exception.message(error)
         {:error, "HTTP error: #{msg}"}
 
-      {:error, _conn, reason} ->
+      {:error, conn, reason} ->
+        _ = Mint.HTTP.close(conn)
         {:error, "WebSocket upgrade failed: #{inspect(reason)}"}
+
+      {:error, reason} ->
+        {:error, "Connection error: #{error_message(reason)}"}
     end
   end
 
@@ -349,10 +478,10 @@ defmodule NostrEx.Socket do
         {:ok, new_state}
 
       {:error, :closed} ->
-        {:error, :connection_closed, %{state | closing?: true, ready?: false}}
+        {:error, :connection_closed, %{state | closing?: true}}
 
       {:error, %Mint.TransportError{reason: :closed}} ->
-        {:error, :connection_closed, %{state | closing?: true, ready?: false}}
+        {:error, :connection_closed, %{state | closing?: true}}
 
       {:error, reason} ->
         {:error, reason, state}
@@ -597,7 +726,7 @@ defmodule NostrEx.Socket do
   @doc """
   Send a message to a given pubsub topic
   """
-  @spec registry_dispatch(atom() | binary(), term()) :: :ok
+  @spec registry_dispatch(atom() | binary() | tuple(), term()) :: :ok
   def registry_dispatch(sub_id, message) do
     Registry.dispatch(NostrEx.PubSub, sub_id, fn entries ->
       for {pid, _} <- entries, do: send(pid, message)
@@ -606,18 +735,14 @@ defmodule NostrEx.Socket do
 
   defp broadcast(topic, message), do: registry_dispatch(topic, message)
 
-  @spec send_close_frame(%__MODULE__{}, binary()) :: :ok
-  defp send_close_frame(%{websocket: nil}, _message), do: :ok
-  defp send_close_frame(%{conn: nil}, _message), do: :ok
+  @spec send_close_frame(%__MODULE__{}, binary()) :: %__MODULE__{}
+  defp send_close_frame(%{websocket: nil} = state, _message), do: state
+  defp send_close_frame(%{conn: nil} = state, _message), do: state
 
-  defp send_close_frame(%{websocket: websocket} = state, message) do
-    case Mint.WebSocket.encode(websocket, {:text, message}) do
-      {:ok, _websocket, data} ->
-        _ = Mint.WebSocket.stream_request_body(state.conn, state.request_ref, data)
-        :ok
-
-      {:error, _reason} ->
-        :ok
+  defp send_close_frame(state, message) do
+    case send_frame(state, {:text, message}) do
+      {:ok, new_state} -> new_state
+      {:error, _reason} -> state
     end
   end
 end
