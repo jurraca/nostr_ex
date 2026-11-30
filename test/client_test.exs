@@ -25,7 +25,10 @@ defmodule NostrEx.ClientTest do
 
       {:ok, event} = NostrEx.create_event(1, content: "named signer")
       assert {:ok, signed_by_name} = Client.sign_event(event, :named_test_signer)
-      assert {:ok, signed_by_tuple} = Client.sign_event(event, {NostrEx.Signer.Local, :named_test_signer})
+
+      assert {:ok, signed_by_tuple} =
+               Client.sign_event(event, {NostrEx.Signer.Local, :named_test_signer})
+
       assert signed_by_name.pubkey == signed_by_tuple.pubkey
 
       GenServer.stop(pid)

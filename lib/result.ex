@@ -32,4 +32,3 @@ defmodule NostrEx.Query.Result do
   def complete?(%__MODULE__{completion: :eose}), do: true
   def complete?(%__MODULE__{}), do: false
 end
-

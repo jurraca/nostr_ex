@@ -44,9 +44,9 @@ defmodule NostrEx.MixProject do
       extras: ["README.md"],
       groups_for_modules: [
         "Consuming events": [NostrEx.Listener, NostrEx.Query, NostrEx.Query.Result],
-        "Subscriptions": [NostrEx.Subscription],
+        Subscriptions: [NostrEx.Subscription],
         "Signing & identity": [NostrEx.Signer, NostrEx.Signer.Local, NostrEx.Nip05],
-        "Internals": [
+        Internals: [
           NostrEx.Client,
           NostrEx.RelayManager,
           NostrEx.Socket,

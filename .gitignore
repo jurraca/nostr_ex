@@ -27,3 +27,10 @@ nostrbase-*.tar
 
 /.nix-mix
 /.nix-hex
+
+# Local dev artifacts & keys
+priv.key
+*.db
+*.db-shm
+*.db-wal
+

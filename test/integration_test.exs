@@ -196,7 +196,10 @@ defmodule NostrEx.IntegrationTest do
       :ok = FakeRelay.stop(relay_a)
 
       eventually(fn ->
-        refute match?(%{ready?: true}, NostrEx.Socket.get_status(elem(NostrEx.RelayManager.lookup(name), 1)))
+        refute match?(
+                 %{ready?: true},
+                 NostrEx.Socket.get_status(elem(NostrEx.RelayManager.lookup(name), 1))
+               )
       end)
 
       # Closing while the relay is down still removes it from RelayAgent.
