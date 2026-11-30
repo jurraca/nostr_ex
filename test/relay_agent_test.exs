@@ -5,10 +5,10 @@ defmodule NostrEx.RelayAgentTest do
   @payload ~s(["REQ","sub_1",{}])
 
   setup do
-    RelayAgent.start_link(%{})
+    RelayAgent.clear()
 
     on_exit(fn ->
-      Agent.update(RelayAgent, fn _state -> %{} end)
+      RelayAgent.clear()
     end)
 
     :ok

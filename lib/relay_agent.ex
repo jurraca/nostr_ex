@@ -1,99 +1,128 @@
 defmodule NostrEx.RelayAgent do
   @moduledoc """
-  Agent mapping relay connections to their active subscriptions.
+  ETS-backed store mapping relay connections to their active subscriptions.
 
-  State shape: `%{relay_name => %{sub_id => serialized_req_payload}}`.
+  Rows are stored as `{{relay_name, sub_id}, serialized_req_payload}` in a
+  public `:set` ETS table with `read_concurrency: true` and
+  `write_concurrency: true`, owned by a supervised GenServer.
 
   This is the source of truth for subscription payloads: it survives socket
   process death, so a reconnecting socket can replay its REQs after coming
   back up (and a crash-respawned socket can restore subscriptions that were
-  active before the crash).
+  active before the crash), without serializing every read/write through a
+  single Agent mailbox.
   """
-  use Agent
 
-  @spec start_link(map()) :: Agent.on_start()
-  def start_link(initial_value) do
-    Agent.start_link(fn -> initial_value end, name: __MODULE__)
+  use GenServer
+
+  @table __MODULE__
+
+  @spec start_link(map()) :: GenServer.on_start()
+  def start_link(initial_value \\ %{}) do
+    GenServer.start_link(__MODULE__, initial_value, name: __MODULE__)
   end
 
+  @impl GenServer
+  def init(initial_value) do
+    :ets.new(@table, [
+      :named_table,
+      :set,
+      :public,
+      read_concurrency: true,
+      write_concurrency: true
+    ])
+
+    if is_map(initial_value) do
+      for {relay_name, subs} <- initial_value,
+          is_map(subs),
+          {sub_id, payload} <- subs do
+        :ets.insert(@table, {{relay_name, sub_id}, payload})
+      end
+    end
+
+    {:ok, %{table: @table}}
+  end
+
+  @doc "Full state snapshot as `%{relay_name => %{sub_id => payload}}`."
   @spec state() :: %{String.t() => %{String.t() => binary()}}
   def state do
-    Agent.get(__MODULE__, & &1)
+    :ets.foldl(
+      fn {{relay_name, sub_id}, payload}, acc ->
+        Map.update(acc, relay_name, %{sub_id => payload}, &Map.put(&1, sub_id, payload))
+      end,
+      %{},
+      @table
+    )
   end
 
-  @doc "All subscriptions recorded for a relay: %{sub_id => payload}."
+  @doc "All subscriptions recorded for a relay: `%{sub_id => payload}` or `nil` if none."
   @spec get(String.t()) :: %{String.t() => binary()} | nil
   def get(relay_name) do
-    Agent.get(__MODULE__, &Map.get(&1, relay_name))
+    case :ets.match_object(@table, {{relay_name, :_}, :_}) do
+      [] ->
+        nil
+
+      rows ->
+        Map.new(rows, fn {{_relay, sub_id}, payload} -> {sub_id, payload} end)
+    end
   end
 
   @doc "Subscription IDs recorded for a relay."
   @spec subscription_ids(String.t()) :: [String.t()]
   def subscription_ids(relay_name) do
-    case get(relay_name) do
-      nil -> []
-      subs -> Map.keys(subs)
-    end
+    :ets.select(@table, [{{{relay_name, :"$1"}, :_}, [], [:"$1"]}])
   end
 
+  @doc "All relays currently tracking `sub_id`."
   @spec get_relays_for_sub(String.t()) :: [String.t()]
   def get_relays_for_sub(sub_id) do
-    Agent.get(__MODULE__, fn state ->
-      state
-      |> Enum.filter(fn {_relay, subs} -> Map.has_key?(subs, sub_id) end)
-      |> Enum.map(fn {relay, _subs} -> relay end)
-    end)
+    :ets.select(@table, [{{{:"$1", sub_id}, :_}, [], [:"$1"]}])
   end
 
+  @doc "Invert the mapping to `%{sub_id => [relay_name]}`."
   @spec get_relays_by_sub() :: %{String.t() => [String.t()]}
   def get_relays_by_sub do
-    state()
-    |> Enum.reduce(%{}, fn {relay_name, subs}, acc ->
-      Enum.reduce(Map.keys(subs), acc, fn sub, inner_acc ->
-        Map.update(inner_acc, sub, [relay_name], &[relay_name | &1])
-      end)
-    end)
+    :ets.foldl(
+      fn {{relay_name, sub_id}, _payload}, acc ->
+        Map.update(acc, sub_id, [relay_name], &[relay_name | &1])
+      end,
+      %{},
+      @table
+    )
   end
 
+  @doc "Unique subscription IDs across all relays."
   @spec get_unique_subscriptions() :: [String.t()]
-  def get_unique_subscriptions() do
-    Agent.get(__MODULE__, fn state ->
-      state |> Map.values() |> Enum.flat_map(&Map.keys/1) |> Enum.uniq()
-    end)
+  def get_unique_subscriptions do
+    @table
+    |> :ets.select([{{{:_, :"$1"}, :_}, [], [:"$1"]}])
+    |> Enum.uniq()
   end
 
   # Records before sending (see Client.subscribe_to_relay): a fast relay
   # rejection must be able to clean up an entry that already exists.
   @spec put_subscription(String.t(), String.t(), binary()) :: :ok
   def put_subscription(relay_name, sub_id, payload) when is_binary(payload) do
-    Agent.update(__MODULE__, fn state ->
-      subs = Map.get(state, relay_name, %{})
-      Map.put(state, relay_name, Map.put(subs, sub_id, payload))
-    end)
+    :ets.insert(@table, {{relay_name, sub_id}, payload})
+    :ok
   end
 
   @spec delete_subscription(String.t(), String.t()) :: :ok
   def delete_subscription(relay_name, sub_id) do
-    Agent.update(__MODULE__, fn state ->
-      case Map.fetch(state, relay_name) do
-        {:ok, subs} ->
-          remaining = Map.delete(subs, sub_id)
-
-          if remaining == %{} do
-            Map.delete(state, relay_name)
-          else
-            Map.put(state, relay_name, remaining)
-          end
-
-        # Unknown relay: nothing to clean up; never plant a phantom key.
-        :error ->
-          state
-      end
-    end)
+    :ets.delete(@table, {relay_name, sub_id})
+    :ok
   end
 
   @spec delete_relay(String.t()) :: :ok
   def delete_relay(relay_name) do
-    Agent.update(__MODULE__, &Map.delete(&1, relay_name))
+    :ets.match_delete(@table, {{relay_name, :_}, :_})
+    :ok
+  end
+
+  @doc "Remove all recorded subscriptions (primarily for test cleanup)."
+  @spec clear() :: :ok
+  def clear do
+    :ets.delete_all_objects(@table)
+    :ok
   end
 end
