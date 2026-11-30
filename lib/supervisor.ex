@@ -30,12 +30,13 @@ defmodule NostrEx.Supervisor do
 
   @impl true
   def init(opts) do
+    relay_manager_opts =
+      Keyword.merge(
+        [strategy: :one_for_one],
+        Keyword.take(opts, [:max_restarts, :max_seconds, :max_children, :strategy])
+      )
+
     children = [
-      {DynamicSupervisor,
-       Keyword.merge(
-         [strategy: :one_for_one, name: NostrEx.RelayManager],
-         Keyword.take(opts, [:max_restarts, :max_seconds, :max_children, :strategy])
-       )},
       {Registry,
        [
          keys: :duplicate,
@@ -43,9 +44,10 @@ defmodule NostrEx.Supervisor do
          partitions: Keyword.get(opts, :partitions, System.schedulers_online())
        ]},
       {Registry, keys: :unique, name: NostrEx.RelayRegistry},
-      {NostrEx.RelayAgent, %{}}
+      {NostrEx.RelayAgent, %{}},
+      {NostrEx.RelayManager, relay_manager_opts}
     ]
 
-    Supervisor.init(children, strategy: :one_for_one)
+    Supervisor.init(children, strategy: :rest_for_one)
   end
 end

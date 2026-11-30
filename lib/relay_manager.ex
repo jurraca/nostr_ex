@@ -21,7 +21,7 @@ defmodule NostrEx.RelayManager do
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
-    DynamicSupervisor.start_link(opts, name: __MODULE__)
+    DynamicSupervisor.start_link(__MODULE__, opts, name: __MODULE__)
   end
 
   @impl true
@@ -56,39 +56,78 @@ defmodule NostrEx.RelayManager do
              __MODULE__,
              {Socket, %{uri: uri, name: name, opts: opts}}
            ) do
-        {:ok, _pid} ->
-          :ok
+        {:ok, pid} ->
+          wait_until_ready(name, pid, Keyword.get(opts, :readiness_timeout, 5_000))
 
         # Another caller already owns this relay slot; adopt it.
-        {:error, {:already_started, _pid}} ->
-          :ok
+        {:error, {:already_started, pid}} ->
+          wait_until_ready(name, pid, Keyword.get(opts, :readiness_timeout, 5_000))
 
         {:error, reason} ->
           {:error, inspect(reason)}
       end
-      |> case do
-        :ok -> wait_until_ready(name, Keyword.get(opts, :readiness_timeout, 5_000))
-        error -> error
+    end
+  end
+
+  defp wait_until_ready(name, pid, timeout) do
+    already_listening? = :relay_events in Registry.keys(NostrEx.PubSub, self())
+    unless already_listening?, do: {:ok, _} = Registry.register(NostrEx.PubSub, :relay_events, [])
+    mon_ref = Process.monitor(pid)
+
+    try do
+      if ready?(name) == true do
+        {:ok, name}
+      else
+        deadline = System.monotonic_time(:millisecond) + timeout
+        await_ready_event(name, mon_ref, deadline, already_listening?)
+      end
+    after
+      Process.demonitor(mon_ref, [:flush])
+
+      unless already_listening? do
+        Registry.unregister(NostrEx.PubSub, :relay_events)
+        flush_relay_events(name)
       end
     end
   end
 
-  defp wait_until_ready(name, timeout) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_wait_until_ready(name, deadline)
-  end
-
-  defp do_wait_until_ready(name, deadline) do
-    cond do
-      ready?(name) == true ->
-        {:ok, name}
-
-      System.monotonic_time(:millisecond) > deadline ->
+  defp await_ready_event(name, mon_ref, deadline, preserve_events?) do
+    case deadline - System.monotonic_time(:millisecond) do
+      remaining when remaining <= 0 ->
         {:error, "relay #{name} not ready within readiness timeout"}
 
-      true ->
-        Process.sleep(20)
-        do_wait_until_ready(name, deadline)
+      remaining ->
+        receive do
+          {:relay_up, ^name} = event ->
+            if preserve_events?, do: send(self(), event)
+            {:ok, name}
+
+          {:relay_failed, ^name, attempts} = event ->
+            if preserve_events?, do: send(self(), event)
+            {:error, "relay #{name} failed after #{attempts} attempts"}
+
+          {:DOWN, ^mon_ref, :process, _pid, {:shutdown, :max_attempts}} ->
+            {:error, "relay #{name} exhausted max reconnect attempts"}
+
+          {:DOWN, ^mon_ref, :process, _pid, _reason} ->
+            # Transient child may be respawning; fall back to waiting for
+            # :relay_up or timeout without a monitor on the dead pid.
+            await_ready_event(name, make_ref(), deadline, preserve_events?)
+        after
+          remaining ->
+            {:error, "relay #{name} not ready within readiness timeout"}
+        end
+    end
+  end
+
+  defp flush_relay_events(name) do
+    receive do
+      {:relay_up, ^name} -> flush_relay_events(name)
+      {:relay_down, ^name, _} -> flush_relay_events(name)
+      {:retry_scheduled, ^name, _, _} -> flush_relay_events(name)
+      {:relay_failed, ^name, _} -> flush_relay_events(name)
+    after
+      0 -> :ok
     end
   end
 
